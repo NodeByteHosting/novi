@@ -1,8 +1,31 @@
-import { PrismaClient, ModerationLog, Warning, Ticket, GuildConfig, AppConfig, ServiceConfig, Announcement } from '@prisma/client';
+import { Prisma, PrismaClient, ModerationLog, Warning, Ticket, GuildConfig, AppConfig, ServiceConfig, Announcement } from '@prisma/client';
 import { EmbedBuilder, TextChannel, User, Collection } from 'discord.js';
 import { logger } from './logger';
 
-const prisma = new PrismaClient();
+
+const CONNECT_RETRY_DELAYS_MS = [250, 1000, 2000];
+
+
+function isUnreachableError(err: unknown): boolean {
+  if ((err as { code?: string } | null)?.code === 'P1001') return true;
+  return err instanceof Prisma.PrismaClientInitializationError
+    && (err.errorCode === 'P1001' || err.message.includes("Can't reach database server"));
+}
+
+const prisma = new PrismaClient().$extends({
+  query: {
+    async $allOperations({ args, query }) {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          return await query(args);
+        } catch (err) {
+          if (!isUnreachableError(err) || attempt >= CONNECT_RETRY_DELAYS_MS.length) throw err;
+          await new Promise(resolve => setTimeout(resolve, CONNECT_RETRY_DELAYS_MS[attempt]));
+        }
+      }
+    }
+  }
+});
 
 const configCache = new Collection<string, { config: GuildConfig | null; expiresAt: number }>();
 const CONFIG_CACHE_TTL = 5 * 60 * 1000; // 5 minutes
@@ -381,6 +404,15 @@ export default {
     try {
       return await getCachedGuildConfig(guildId);
     } catch (err) {
+      // Use the expired config during an outage rather than acting as if none exists
+      const stale = configCache.get(guildId);
+      if (stale && isUnreachableError(err)) {
+        logger.warn('Database unreachable, using last known guild config', {
+          context: 'Database',
+          guildId
+        });
+        return stale.config;
+      }
       logger.error('Failed to get guild config', {
         context: 'Database',
         error: err,
